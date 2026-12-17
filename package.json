@@ -1,0 +1,13 @@
+{
+  "name": "voice-network-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail"
+  },
+  "dependencies": {
+    "wrangler": "4.175.0"
+  }
+}
