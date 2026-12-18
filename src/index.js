@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 
-const API_VERSION = "1.0.0";
+const API_VERSION = "1.0.1";
 const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
 const TICKET_TTL_MS = 60 * 1000;
 const MAX_PARTICIPANTS = 4;
@@ -246,7 +246,10 @@ export class RoomDurableObject extends DurableObject {
     }
     room.closed = true;
     room.closedAt = Date.now();
+    // Chat history belongs only to the active room session. Do not retain it after close.
+    room.history = [];
     await this.ctx.storage.put("room", room);
+    this.broadcast({ type: "chat_cleared", reason: "room_closed", timestamp: Date.now() });
     this.broadcast({ type: "room_closed", reason: "host_closed" });
     for (const ws of this.ctx.getWebSockets()) {
       try { ws.close(4001, "Room closed"); } catch (_) {}
@@ -439,7 +442,13 @@ export class RoomDurableObject extends DurableObject {
     if (index < 0) return;
     const removed = room.participants[index];
     room.participants.splice(index, 1);
+    // A participant leaving ends the current chat session for everyone still in the room.
+    // Clear persisted history as well so a later rejoin cannot replay stale messages.
+    room.history = [];
     await this.ctx.storage.put("room", room);
+    if (!room.closed) {
+      this.broadcast({ type: "chat_cleared", reason: "participant_left", playerId, nickname: removed.nickname, timestamp: Date.now() });
+    }
     this.broadcast({ type: "participant_left", playerId, nickname: removed.nickname, timestamp: Date.now() });
     this.broadcastParticipants();
   }
