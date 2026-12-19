@@ -1,12 +1,19 @@
 import { DurableObject } from "cloudflare:workers";
 
-const API_VERSION = "1.0.1";
+const API_VERSION = "1.0.4";
 const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
 const TICKET_TTL_MS = 60 * 1000;
 const MAX_PARTICIPANTS = 4;
-const MAX_CHAT_LENGTH = 2000;
+const MAX_CHAT_LENGTH = 4096;
 const MAX_SIGNAL_BYTES = 12000;
-const MAX_FILE_SIZE = 512 * 1024 * 1024;
+const MAX_CHAT_RATE = 12;
+const CHAT_RATE_WINDOW_MS = 10000;
+const MAX_WS_MESSAGES_PER_WINDOW = 100;
+const WS_RATE_WINDOW_MS = 10000;
+const JOIN_PROOF_TIMEOUT_MS = 30000;
+const MAX_PENDING_UNVERIFIED = 1;
+const MAX_CREATE_PER_IP = 12;
+const CREATE_RATE_WINDOW_MS = 10 * 60 * 1000;
 
 export default {
   async fetch(request, env) {
@@ -19,10 +26,10 @@ export default {
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
       return json({
         ok: true,
-        service: "VOICE Network",
+        service: "Encoder & Decoder Chat Network",
         role: "signaling-and-room-coordination",
         version: API_VERSION,
-        transport: "websocket-signaling; direct-udp-client; optional-cloudflare-turn",
+        transport: "websocket-signaling; direct-udp-client",
         audioRelay: false,
         fileRelay: false,
         maxParticipants: MAX_PARTICIPANTS,
@@ -33,16 +40,15 @@ export default {
     if (request.method === "GET" && url.pathname === "/api/info") {
       return json({
         ok: true,
-        service: "VOICE Network",
+        service: "Encoder & Decoder Chat Network",
         apiVersion: API_VERSION,
-        roomTokenFormat: "VC1-<32 hex room id>-<43 base64url secret chars>",
+        roomTokenFormat: "64 base64url characters; room identifier plus a client-only 256-bit encryption secret",
         maxParticipants: MAX_PARTICIPANTS,
         websocketPath: "/api/rooms/{roomId}/ws?ticket={one-time-ticket}",
         routes: [
           "POST /api/rooms/create",
           "POST /api/rooms/join",
           "POST /api/rooms/{roomId}/close",
-          "POST /api/rooms/{roomId}/turn-credentials",
           "GET /api/rooms/{roomId}/ws?ticket=...",
         ],
       });
@@ -57,7 +63,7 @@ export default {
         return await joinRoom(request, env, url);
       }
 
-      const roomMatch = url.pathname.match(/^\/api\/rooms\/([a-f0-9]{32})(?:\/(ws|close|turn-credentials))?$/i);
+      const roomMatch = url.pathname.match(/^\/api\/rooms\/([a-f0-9]{32})(?:\/(ws|close))?$/i);
       if (roomMatch) {
         const roomId = roomMatch[1].toLowerCase();
         const action = roomMatch[2] || "status";
@@ -86,10 +92,6 @@ export default {
           });
         }
 
-        if (action === "turn-credentials" && request.method === "POST") {
-          return await turnCredentials(request, env, stub);
-        }
-
         if (action === "status" && request.method === "GET") {
           return error("authentication_required", "El estado de la sala se consulta después de autenticar el participante.", 401);
         }
@@ -98,8 +100,8 @@ export default {
       return error("not_found", "Ruta no encontrada. Consulta GET /api/info.", 404);
     } catch (err) {
       if (err && err.statusCode) return error(err.code || "bad_request", err.message, err.statusCode);
-      console.error("VOICE Network request failed", err && err.stack ? err.stack : String(err));
-      return error("internal_error", "Error interno del servicio VOICE Network.", 500);
+      console.error("Encoder & Decoder Chat Network request failed", err && err.stack ? err.stack : String(err));
+      return error("internal_error", "Error interno del servicio Encoder & Decoder Chat Network.", 500);
     }
   },
 };
@@ -107,6 +109,7 @@ export default {
 export class RoomDurableObject extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.messageRates = new Map();
   }
 
   async fetch(request) {
@@ -118,8 +121,8 @@ export class RoomDurableObject extends DurableObject {
     if (request.method === "POST" && url.pathname === "/internal/join") {
       return this.joinRoom(await request.json());
     }
-    if (request.method === "POST" && url.pathname === "/internal/authorize") {
-      return this.authorizeRoom(await request.json());
+    if (request.method === "POST" && url.pathname === "/internal/create-rate") {
+      return this.checkCreateRate(await request.json());
     }
     if (request.method === "POST" && url.pathname === "/internal/close") {
       return this.closeRoom(await request.json());
@@ -128,6 +131,26 @@ export class RoomDurableObject extends DurableObject {
       return this.openWebSocket(request, url);
     }
     return error("not_found", "Ruta interna no encontrada.", 404);
+  }
+
+  async checkCreateRate(input) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const now = Date.now();
+      const ip = cleanClientIp(input.clientIp);
+      const rates = (await this.ctx.storage.get("createRates")) || {};
+      let entry = rates[ip];
+      if (!entry || now - entry.startedAt >= CREATE_RATE_WINDOW_MS) {
+        entry = { startedAt: now, count: 0 };
+      }
+      if (entry.count >= MAX_CREATE_PER_IP) {
+        await this.ctx.storage.put("createRates", pruneCreateRates(rates, now));
+        return error("create_rate_limited", "Se crearon demasiadas salas desde esta conexión. Espera unos minutos.", 429);
+      }
+      entry.count++;
+      rates[ip] = entry;
+      await this.ctx.storage.put("createRates", pruneCreateRates(rates, now));
+      return json({ ok: true });
+    });
   }
 
   async createRoom(input) {
@@ -142,13 +165,13 @@ export class RoomDurableObject extends DurableObject {
       nickname: cleanNickname(input.nickname),
       host: true,
       connected: false,
+      verified: true,
       muted: false,
       activity: "",
       joinedAt: now,
     };
     const room = {
       id: input.roomId,
-      inviteHash: input.inviteHash,
       ownerHash: input.ownerHash,
       createdAt: now,
       expiresAt: now + ROOM_TTL_MS,
@@ -156,7 +179,7 @@ export class RoomDurableObject extends DurableObject {
       participants: [host],
       history: [],
       pendingTickets: {},
-      failedAttempts: {},
+      joinAttempts: {},
     };
 
     const ticketHash = await sha256Hex(input.ticket);
@@ -179,34 +202,34 @@ export class RoomDurableObject extends DurableObject {
     const now = Date.now();
     cleanupPending(room, now);
 
-    const ip = String(input.clientIp || "unknown").slice(0, 64);
-    const attempts = room.failedAttempts[ip] || { count: 0, since: now };
+    const ip = cleanClientIp(input.clientIp);
+    const attempts = room.joinAttempts[ip] || { count: 0, since: now };
     if (now - attempts.since > 5 * 60 * 1000) {
       attempts.count = 0;
       attempts.since = now;
     }
     if (attempts.count >= 15) {
       await this.ctx.storage.put("room", room);
-      return error("rate_limited", "Demasiados intentos. Espera unos minutos.", 429);
+      return error("rate_limited", "Demasiadas solicitudes. Espera unos minutos.", 429);
     }
-
-    if (!constantTimeEqual(room.inviteHash, input.inviteHash)) {
-      attempts.count += 1;
-      room.failedAttempts[ip] = attempts;
-      const attemptIps = Object.keys(room.failedAttempts);
-      if (attemptIps.length > 100) {
-        const oldest = attemptIps.slice(0, attemptIps.length - 100);
-        for (const oldIp of oldest) delete room.failedAttempts[oldIp];
-      }
-      await this.ctx.storage.put("room", room);
-      return error("invalid_token", "El token no es válido.", 401);
+    attempts.count += 1;
+    room.joinAttempts[ip] = attempts;
+    const attemptIps = Object.keys(room.joinAttempts);
+    if (attemptIps.length > 100) {
+      const oldest = attemptIps.slice(0, attemptIps.length - 100);
+      for (const oldIp of oldest) delete room.joinAttempts[oldIp];
     }
 
     const existing = room.participants.find(p => p.id === input.playerId && p.connected);
-    if (existing) return error("already_joined", "Este participante ya está conectado.", 409);
-    if (room.participants.length >= MAX_PARTICIPANTS) {
+    if (existing) {
       await this.ctx.storage.put("room", room);
-      return error("room_full", "La sala ya tiene cuatro participantes.", 409);
+      return error("already_joined", "Este participante ya está conectado.", 409);
+    }
+    const verifiedCount = room.participants.filter(p => p.host || p.verified).length;
+    const pendingCount = room.participants.filter(p => !p.host && !p.verified).length;
+    if (verifiedCount >= MAX_PARTICIPANTS || pendingCount >= MAX_PENDING_UNVERIFIED) {
+      await this.ctx.storage.put("room", room);
+      return error("room_busy", "Ya hay una invitación pendiente de verificar. Intenta de nuevo en unos segundos.", 429);
     }
 
     const participant = {
@@ -214,6 +237,8 @@ export class RoomDurableObject extends DurableObject {
       nickname: cleanNickname(input.nickname),
       host: false,
       connected: false,
+      verified: false,
+      verifyExpiresAt: now + JOIN_PROOF_TIMEOUT_MS,
       muted: false,
       activity: "",
       joinedAt: now,
@@ -224,17 +249,6 @@ export class RoomDurableObject extends DurableObject {
     await this.ctx.storage.put("room", room);
 
     return json({ ok: true, playerId: participant.id, ticket: input.ticket, expiresAt: room.expiresAt });
-  }
-
-  async authorizeRoom(input) {
-    const room = await this.ctx.storage.get("room");
-    if (!room || room.closed || room.expiresAt <= Date.now()) {
-      return error("room_not_found", "La sala no existe o ha caducado.", 404);
-    }
-    if (!constantTimeEqual(room.inviteHash, input.inviteHash)) {
-      return error("invalid_token", "El token no es válido.", 401);
-    }
-    return json({ ok: true, expiresAt: room.expiresAt });
   }
 
   async closeRoom(input) {
@@ -296,14 +310,14 @@ export class RoomDurableObject extends DurableObject {
         type: "welcome",
         roomId: room.id,
         self: publicParticipant(participant),
-        participants: room.participants.filter(p => p.connected).map(publicParticipant),
-        history: room.history.slice(-50),
+        participants: room.participants.filter(p => p.connected && (p.host || p.verified)).map(publicParticipant),
+        history: participant.verified || participant.host ? room.history.slice(-50) : [],
         serverTime: Date.now(),
       }));
     } catch (_) {}
 
-    this.broadcast({ type: "participant_joined", participant: publicParticipant(participant) }, server);
-    this.broadcastParticipants();
+    // New clients remain invisible to the room until the host validates an
+    // end-to-end proof of invitation-token possession.
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -328,10 +342,70 @@ export class RoomDurableObject extends DurableObject {
     }
     if (!data || typeof data.type !== "string") return;
 
+    const now = Date.now();
+    let rate = this.messageRates.get(ws);
+    if (!rate || now - rate.startedAt >= WS_RATE_WINDOW_MS) {
+      rate = { startedAt: now, total: 0, chat: 0 };
+      this.messageRates.set(ws, rate);
+    }
+    rate.total++;
+    if (data.type === "chat") rate.chat++;
+    if (rate.total > MAX_WS_MESSAGES_PER_WINDOW || rate.chat > MAX_CHAT_RATE) {
+      this.send(ws, { type: "error", code: "rate_limited" });
+      try { ws.close(4008, "Rate limited"); } catch (_) {}
+      return;
+    }
+
     const room = await this.ctx.storage.get("room");
     if (!room || room.closed) return;
     const participant = room.participants.find(p => p.id === playerId && p.connected);
-    if (!participant) return;
+    if (!participant) {
+      try { ws.close(4001, "Participant no longer active"); } catch (_) {}
+      return;
+    }
+    if (!participant.host && !participant.verified && participant.verifyExpiresAt <= now) {
+      room.participants = room.participants.filter(p => p.id !== playerId);
+      await this.ctx.storage.put("room", room);
+      try { ws.close(4001, "Invitation proof expired"); } catch (_) {}
+      return;
+    }
+
+    if (data.type === "member_verified") {
+      if (!participant.host) {
+        this.send(ws, { type: "error", code: "host_only" });
+        return;
+      }
+      const memberId = String(data.playerId || "");
+      const verified = await this.verifyParticipant(playerId, memberId);
+      if (verified) {
+        this.broadcast({ type: "participant_joined", participant: verified }, ws);
+        this.broadcastParticipants();
+      }
+      return;
+    }
+
+    if (!participant.host && !participant.verified && data.type !== "ping") {
+      if (data.type !== "signal") {
+        this.send(ws, { type: "error", code: "invitation_proof_required" });
+        return;
+      }
+      const proofPayload = data.payload && typeof data.payload === "object" ? data.payload : null;
+      const proofPayloadSize = proofPayload ? JSON.stringify(proofPayload).length : 999999;
+      const host = room.participants.find(p => p.host && p.connected && p.verified);
+      const proofText = proofPayload ? String(proofPayload.proof || "") : "";
+      if (!host || proofPayloadSize > 256 || String(data.to || "") !== host.id || proofPayload.kind !== "call-proof" || !/^[A-Za-z0-9_-]{66}$/.test(proofText)) {
+        this.send(ws, { type: "error", code: "invitation_proof_required" });
+        return;
+      }
+      this.sendToParticipant(host.id, {
+        type: "signal",
+        from: participant.id,
+        fromName: participant.nickname,
+        payload: { kind: "call-proof", proof: proofText },
+        timestamp: Date.now(),
+      });
+      return;
+    }
 
     if (data.type === "ping") {
       this.send(ws, { type: "pong", time: Date.now(), echo: data.time || null });
@@ -339,8 +413,70 @@ export class RoomDurableObject extends DurableObject {
     }
 
     if (data.type === "chat") {
-      const chatText = cleanText(data.text, MAX_CHAT_LENGTH);
-      if (!chatText) return;
+      const chatText = String(data.text || "");
+      if (chatText.length < 111 || chatText.length > MAX_CHAT_LENGTH || !/^[A-Za-z0-9_-]+$/.test(chatText)) {
+        this.send(ws, { type: "error", code: "encrypted_chat_required" });
+        return;
+      }
+      const entry = await this.appendChat(playerId, chatText);
+      if (entry) this.broadcast(entry);
+      return;
+    }
+
+    if (data.type === "signal") {
+      const targetId = String(data.to || "");
+      const payloadText = JSON.stringify(data.payload ?? null);
+      if (!targetId || payloadText.length > MAX_SIGNAL_BYTES) return;
+      const target = room.participants.find(p => p.id === targetId && p.connected && (p.host || p.verified));
+      if (!target) return;
+      this.sendToParticipant(targetId, {
+        type: "signal",
+        from: participant.id,
+        fromName: participant.nickname,
+        payload: data.payload ?? null,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+
+    this.send(ws, { type: "error", code: "unknown_message_type" });
+  }
+
+  async webSocketClose(ws, code, reason) {
+    this.messageRates.delete(ws);
+    await this.removeParticipant(ws);
+    if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) {
+      try { ws.close(code, reason); } catch (_) {}
+    }
+  }
+
+  async webSocketError(ws) {
+    this.messageRates.delete(ws);
+    await this.removeParticipant(ws);
+  }
+
+  async verifyParticipant(hostPlayerId, memberId) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const room = await this.ctx.storage.get("room");
+      if (!room || room.closed) return null;
+      const host = room.participants.find(p => p.id === hostPlayerId && p.host && p.connected && p.verified);
+      const target = room.participants.find(p => p.id === memberId && p.connected && !p.host && !p.verified);
+      if (!host || !target || target.verifyExpiresAt <= Date.now()) return null;
+      target.verified = true;
+      target.verifiedAt = Date.now();
+      target.verifyExpiresAt = 0;
+      await this.ctx.storage.put("room", room);
+      return publicParticipant(target);
+    });
+  }
+
+  async appendChat(playerId, chatText) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const room = await this.ctx.storage.get("room");
+      if (!room || room.closed) return null;
+      const participant = room.participants.find(p => p.id === playerId && p.connected && (p.host || p.verified));
+      if (!participant) return null;
       const entry = {
         type: "chat",
         messageId: randomHex(8),
@@ -352,105 +488,33 @@ export class RoomDurableObject extends DurableObject {
       room.history.push(entry);
       if (room.history.length > 100) room.history = room.history.slice(-100);
       await this.ctx.storage.put("room", room);
-      this.broadcast(entry);
-      return;
-    }
-
-    if (data.type === "signal") {
-      const targetId = String(data.to || "");
-      const payloadText = JSON.stringify(data.payload ?? null);
-      if (!targetId || payloadText.length > MAX_SIGNAL_BYTES) return;
-      this.sendToParticipant(targetId, {
-        type: "signal",
-        from: participant.id,
-        fromName: participant.nickname,
-        payload: data.payload ?? null,
-        timestamp: Date.now(),
-      });
-      return;
-    }
-
-    if (data.type === "mic") {
-      participant.muted = !!data.muted;
-      await this.ctx.storage.put("room", room);
-      this.broadcast({ type: "mic_state", playerId, nickname: participant.nickname, muted: participant.muted });
-      this.broadcastParticipants();
-      return;
-    }
-
-    if (data.type === "activity") {
-      participant.activity = cleanText(data.title, 160);
-      await this.ctx.storage.put("room", room);
-      this.broadcast({ type: "activity", playerId, nickname: participant.nickname, title: participant.activity });
-      return;
-    }
-
-    if (data.type === "file_offer") {
-      const targetId = String(data.to || "");
-      const transferId = cleanText(data.transferId, 80);
-      const name = cleanText(data.name, 180);
-      const size = Number(data.size);
-      if (!targetId || !transferId || !name || !Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_SIZE) return;
-      this.sendToParticipant(targetId, {
-        type: "file_offer",
-        from: playerId,
-        fromName: participant.nickname,
-        transferId,
-        name,
-        size,
-        timestamp: Date.now(),
-      });
-      return;
-    }
-
-    if (data.type === "file_response" || data.type === "file_cancel") {
-      const targetId = String(data.to || "");
-      const transferId = cleanText(data.transferId, 80);
-      if (!targetId || !transferId) return;
-      this.sendToParticipant(targetId, {
-        type: data.type,
-        from: playerId,
-        fromName: participant.nickname,
-        transferId,
-        accepted: data.type === "file_response" ? !!data.accepted : undefined,
-        reason: data.type === "file_cancel" ? cleanText(data.reason, 100) : undefined,
-      });
-      return;
-    }
-
-    this.send(ws, { type: "error", code: "unknown_message_type" });
-  }
-
-  async webSocketClose(ws, code, reason) {
-    await this.removeParticipant(ws);
-    if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) {
-      try { ws.close(code, reason); } catch (_) {}
-    }
-  }
-
-  async webSocketError(ws) {
-    await this.removeParticipant(ws);
+      return entry;
+    });
   }
 
   async removeParticipant(ws) {
     const attachment = ws.deserializeAttachment() || {};
     const playerId = attachment.playerId;
     if (!playerId) return;
-    const room = await this.ctx.storage.get("room");
-    if (!room) return;
-    const index = room.participants.findIndex(p => p.id === playerId);
-    if (index < 0) return;
-    const removed = room.participants[index];
-    room.participants.splice(index, 1);
-    // A participant leaving ends the current chat session for everyone still in the room.
-    // Clear persisted history as well so a later rejoin cannot replay stale messages.
-    room.history = [];
-    await this.ctx.storage.put("room", room);
-    if (!room.closed) {
-      this.broadcast({ type: "chat_cleared", reason: "participant_left", playerId, nickname: removed.nickname, timestamp: Date.now() });
+    const removed = await this.ctx.blockConcurrencyWhile(async () => {
+      const room = await this.ctx.storage.get("room");
+      if (!room) return null;
+      const index = room.participants.findIndex(p => p.id === playerId);
+      if (index < 0) return null;
+      const participant = room.participants[index];
+      room.participants.splice(index, 1);
+      if (participant.host || participant.verified) room.history = [];
+      await this.ctx.storage.put("room", room);
+      return participant;
+    });
+    if (!removed) return;
+    if (removed.host || removed.verified) {
+      if (!(await this.ctx.storage.get("room"))?.closed) {
+        this.broadcast({ type: "chat_cleared", reason: "participant_left", playerId, nickname: removed.nickname, timestamp: Date.now() });
+      }
+      this.broadcast({ type: "participant_left", playerId, nickname: removed.nickname, timestamp: Date.now() });
+      this.broadcastParticipants();
     }
-    this.broadcast({ type: "participant_left", playerId, nickname: removed.nickname, timestamp: Date.now() });
-    this.broadcastParticipants();
   }
 
   broadcastParticipants() {
@@ -458,9 +522,9 @@ export class RoomDurableObject extends DurableObject {
       if (!room) return;
       this.broadcast({
         type: "participants",
-        count: room.participants.filter(p => p.connected).length,
+        count: room.participants.filter(p => p.connected && (p.host || p.verified)).length,
         max: MAX_PARTICIPANTS,
-        participants: room.participants.filter(p => p.connected).map(publicParticipant),
+        participants: room.participants.filter(p => p.connected && (p.host || p.verified)).map(publicParticipant),
       });
     }).catch(() => {});
   }
@@ -490,11 +554,16 @@ export class RoomDurableObject extends DurableObject {
 
 async function createRoom(request, env, url) {
   const body = await readJson(request);
+  const clientIp = cleanClientIp(request.headers.get("CF-Connecting-IP"));
+  const limiter = env.ROOMS.get(env.ROOMS.idFromName("global-create-rate"));
+  const rateResponse = await limiter.fetch("https://room.internal/internal/create-rate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clientIp }),
+  });
+  if (!rateResponse.ok) return rateResponse;
   const nickname = cleanNickname(body.nickname);
   const roomId = randomHex(16);
-  const tokenSecret = randomBytes(32);
-  const token = "VC1-" + roomId + "-" + base64Url(tokenSecret);
-  const inviteHash = await sha256HexBytes(tokenSecret);
   const ownerKey = base64Url(randomBytes(32));
   const ownerHash = await sha256Hex(ownerKey);
   const playerId = randomHex(8);
@@ -504,7 +573,7 @@ async function createRoom(request, env, url) {
   const response = await stub.fetch("https://room.internal/internal/create", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ roomId, nickname, inviteHash, ownerHash, playerId, ticket }),
+    body: JSON.stringify({ roomId, nickname, ownerHash, playerId, ticket }),
   });
   const result = await response.json();
   if (!response.ok || !result.ok) return json(result, response.status);
@@ -512,81 +581,46 @@ async function createRoom(request, env, url) {
   const wsUrl = makeWebSocketUrl(url, roomId, ticket);
   return json({
     ok: true,
+    apiVersion: API_VERSION,
     roomId,
-    token,
     ownerKey,
     playerId,
     ticket,
     wsUrl,
     maxParticipants: MAX_PARTICIPANTS,
     expiresAt: result.expiresAt,
-    note: "Guarda el ownerKey de forma privada. Comparte solamente el token de invitación.",
   }, 201);
 }
 
 async function joinRoom(request, env, url) {
   const body = await readJson(request);
-  const parsed = parseInviteToken(body.token);
-  if (!parsed) return error("invalid_token_format", "El token no tiene un formato válido.", 400);
+  const roomId = String(body.roomId || "").toLowerCase();
+  if (!/^[a-f0-9]{32}$/.test(roomId))
+    return error("invalid_room", "La invitación no es válida.", 400);
   const nickname = cleanNickname(body.nickname);
-  const inviteHash = await sha256HexBytes(parsed.secretBytes);
   const playerId = randomHex(8);
   const ticket = base64Url(randomBytes(32));
-  const stub = getRoomStub(env, parsed.roomId);
+  const stub = getRoomStub(env, roomId);
   const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
 
   const response = await stub.fetch("https://room.internal/internal/join", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ inviteHash, nickname, playerId, ticket, clientIp }),
+    body: JSON.stringify({ nickname, playerId, ticket, clientIp }),
   });
   const result = await response.json();
   if (!response.ok || !result.ok) return json(result, response.status);
 
   return json({
     ok: true,
-    roomId: parsed.roomId,
+    apiVersion: API_VERSION,
+    roomId,
     playerId: result.playerId,
     ticket: result.ticket,
-    wsUrl: makeWebSocketUrl(url, parsed.roomId, result.ticket),
+    wsUrl: makeWebSocketUrl(url, roomId, result.ticket),
     maxParticipants: MAX_PARTICIPANTS,
     expiresAt: result.expiresAt,
   }, 200);
-}
-
-async function turnCredentials(request, env, stub) {
-  if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) {
-    return error("turn_not_configured", "TURN todavía no está configurado en los Secrets de este Worker.", 503);
-  }
-  const body = await readJson(request);
-  const parsed = parseInviteToken(body.token);
-  if (!parsed) return error("invalid_token_format", "El token no tiene un formato válido.", 400);
-  const inviteHash = await sha256HexBytes(parsed.secretBytes);
-  const authResponse = await stub.fetch("https://room.internal/internal/authorize", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ inviteHash }),
-  });
-  if (!authResponse.ok) return json(await authResponse.json(), authResponse.status);
-
-  const ttl = Math.max(600, Math.min(86400, Number(body.ttl) || 3600));
-  const apiUrl = "https://rtc.live.cloudflare.com/v1/turn/keys/" + encodeURIComponent(env.TURN_KEY_ID) + "/credentials/generate-ice-servers";
-  const turnResponse = await fetch(apiUrl, {
-    method: "POST",
-    headers: {
-      "Authorization": "Bearer " + env.TURN_KEY_API_TOKEN,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ ttl }),
-  });
-  const text = await turnResponse.text();
-  if (!turnResponse.ok) {
-    console.error("Cloudflare TURN credential generation failed", turnResponse.status, text.slice(0, 500));
-    return error("turn_credentials_failed", "Cloudflare no pudo generar las credenciales TURN.", 502);
-  }
-  let data;
-  try { data = JSON.parse(text); } catch (_) { return error("turn_invalid_response", "Respuesta TURN no válida.", 502); }
-  return json({ ok: true, ...data, ttl });
 }
 
 function getRoomStub(env, roomId) {
@@ -596,10 +630,33 @@ function getRoomStub(env, roomId) {
 }
 
 async function readJson(request) {
-  const length = Number(request.headers.get("Content-Length") || 0);
-  if (length > 32768) throw httpError(413, "body_too_large", "El cuerpo de la solicitud es demasiado grande.");
-  const text = await request.text();
-  if (text.length > 32768) throw httpError(413, "body_too_large", "El cuerpo de la solicitud es demasiado grande.");
+  const declaredLength = Number(request.headers.get("Content-Length") || 0);
+  if (Number.isFinite(declaredLength) && declaredLength > 32768)
+    throw httpError(413, "body_too_large", "El cuerpo de la solicitud es demasiado grande.");
+
+  if (!request.body) return {};
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let text = "";
+  let received = 0;
+  try {
+    while (true) {
+      const part = await reader.read();
+      if (part.done) break;
+      received += part.value.byteLength;
+      if (received > 32768) {
+        try { await reader.cancel(); } catch (_) {}
+        throw httpError(413, "body_too_large", "El cuerpo de la solicitud es demasiado grande.");
+      }
+      text += decoder.decode(part.value, { stream: true });
+    }
+    text += decoder.decode();
+  } catch (err) {
+    if (err && err.statusCode) throw err;
+    throw httpError(400, "invalid_json", "El cuerpo JSON no es válido.");
+  } finally {
+    try { reader.releaseLock(); } catch (_) {}
+  }
   try { return text ? JSON.parse(text) : {}; }
   catch (_) { throw httpError(400, "invalid_json", "El cuerpo JSON no es válido."); }
 }
@@ -611,16 +668,18 @@ function httpError(statusCode, code, message) {
   return err;
 }
 
-function parseInviteToken(value) {
-  if (typeof value !== "string") return null;
-  const normalized = value.trim().replace(/\s+/g, "");
-  const match = normalized.match(/^VC1-([a-f0-9]{32})-([A-Za-z0-9_-]{43})$/i);
-  if (!match) return null;
-  try {
-    const secretBytes = fromBase64Url(match[2]);
-    if (secretBytes.length !== 32) return null;
-    return { roomId: match[1].toLowerCase(), secretBytes };
-  } catch (_) { return null; }
+function pruneCreateRates(rates, now) {
+  const keys = Object.keys(rates);
+  for (const key of keys) {
+    const item = rates[key];
+    if (!item || now - item.startedAt >= CREATE_RATE_WINDOW_MS) delete rates[key];
+  }
+  const remaining = Object.keys(rates);
+  if (remaining.length > 2048) {
+    remaining.sort((a, b) => rates[a].startedAt - rates[b].startedAt);
+    for (let i = 0; i < remaining.length - 2048; i++) delete rates[remaining[i]];
+  }
+  return rates;
 }
 
 function cleanupPending(room, now) {
@@ -630,6 +689,7 @@ function cleanupPending(room, now) {
       room.participants = room.participants.filter(p => p.id !== (ticket && ticket.playerId));
     }
   }
+  room.participants = room.participants.filter(p => p.host || p.verified || !p.verifyExpiresAt || p.verifyExpiresAt > now);
 }
 
 function publicParticipant(p) {
@@ -641,6 +701,11 @@ function publicParticipant(p) {
     activity: p.activity || "",
     connected: !!p.connected,
   };
+}
+
+function cleanClientIp(value) {
+  const ip = String(value || "unknown").trim().slice(0, 64);
+  return /^[0-9a-fA-F:.]{2,64}$/.test(ip) ? ip.toLowerCase() : "unknown";
 }
 
 function cleanNickname(value) {

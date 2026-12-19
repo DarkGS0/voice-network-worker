@@ -1,5 +1,5 @@
 {
-  "name": "voice-network-worker",
+  "name": "edchat-network-worker",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,5 +9,6 @@
   },
   "dependencies": {
     "wrangler": "4.175.0"
-  }
+  },
+  "version": "1.0.4"
 }
