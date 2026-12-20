@@ -1,8 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 
-const API_VERSION = "1.0.4";
+const API_VERSION = "1.0.5";
 const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
 const TICKET_TTL_MS = 60 * 1000;
+const RECONNECT_GRACE_MS = 45 * 1000;
 const MAX_PARTICIPANTS = 4;
 const MAX_CHAT_LENGTH = 4096;
 const MAX_SIGNAL_BYTES = 12000;
@@ -49,6 +50,7 @@ export default {
           "POST /api/rooms/create",
           "POST /api/rooms/join",
           "POST /api/rooms/{roomId}/close",
+          "POST /api/rooms/{roomId}/resume",
           "GET /api/rooms/{roomId}/ws?ticket=...",
         ],
       });
@@ -63,7 +65,7 @@ export default {
         return await joinRoom(request, env, url);
       }
 
-      const roomMatch = url.pathname.match(/^\/api\/rooms\/([a-f0-9]{32})(?:\/(ws|close))?$/i);
+      const roomMatch = url.pathname.match(/^\/api\/rooms\/([a-f0-9]{32})(?:\/(ws|close|resume))?$/i);
       if (roomMatch) {
         const roomId = roomMatch[1].toLowerCase();
         const action = roomMatch[2] || "status";
@@ -89,6 +91,31 @@ export default {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ ownerKey: String(body.ownerKey) }),
+          });
+        }
+
+        if (action === "resume" && request.method === "POST") {
+          const body = await readJson(request);
+          const playerId = String(body.playerId || "");
+          const resumeToken = String(body.resumeToken || "");
+          const clientIp = cleanClientIp(request.headers.get("CF-Connecting-IP"));
+          if (!/^[a-f0-9]{16}$/.test(playerId) || !/^[A-Za-z0-9_-]{43}$/.test(resumeToken))
+            return error("invalid_resume_credentials", "La sesión de recuperación no es válida.", 400);
+          const response = await stub.fetch("https://room.internal/internal/resume", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ playerId, resumeToken, clientIp }),
+          });
+          const result = await response.json();
+          if (!response.ok || !result.ok) return json(result, response.status);
+          return json({
+            ok: true,
+            apiVersion: API_VERSION,
+            roomId,
+            playerId,
+            ticket: result.ticket,
+            wsUrl: makeWebSocketUrl(url, roomId, result.ticket),
+            expiresAt: result.expiresAt,
           });
         }
 
@@ -120,6 +147,9 @@ export class RoomDurableObject extends DurableObject {
     }
     if (request.method === "POST" && url.pathname === "/internal/join") {
       return this.joinRoom(await request.json());
+    }
+    if (request.method === "POST" && url.pathname === "/internal/resume") {
+      return this.resumeRoom(await request.json());
     }
     if (request.method === "POST" && url.pathname === "/internal/create-rate") {
       return this.checkCreateRate(await request.json());
@@ -169,6 +199,10 @@ export class RoomDurableObject extends DurableObject {
       muted: false,
       activity: "",
       joinedAt: now,
+      resumeHash: await sha256Hex(input.resumeToken),
+      disconnectedAt: null,
+      resumeUntil: null,
+      sessionId: null,
     };
     const room = {
       id: input.roomId,
@@ -242,6 +276,10 @@ export class RoomDurableObject extends DurableObject {
       muted: false,
       activity: "",
       joinedAt: now,
+      resumeHash: await sha256Hex(input.resumeToken),
+      disconnectedAt: null,
+      resumeUntil: null,
+      sessionId: null,
     };
     room.participants.push(participant);
     const ticketHash = await sha256Hex(input.ticket);
@@ -249,6 +287,57 @@ export class RoomDurableObject extends DurableObject {
     await this.ctx.storage.put("room", room);
 
     return json({ ok: true, playerId: participant.id, ticket: input.ticket, expiresAt: room.expiresAt });
+  }
+
+  async resumeRoom(input) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const room = await this.ctx.storage.get("room");
+      const now = Date.now();
+      if (!room || room.closed || room.expiresAt <= now)
+        return error("room_not_found", "La sala ya no está disponible.", 404);
+      const playerId = String(input.playerId || "");
+      const resumeToken = String(input.resumeToken || "");
+      if (!/^[a-f0-9]{16}$/.test(playerId) || !/^[A-Za-z0-9_-]{43}$/.test(resumeToken))
+        return error("invalid_resume_credentials", "La sesión de recuperación no es válida.", 400);
+      const ip = cleanClientIp(input.clientIp);
+      room.resumeAttempts = room.resumeAttempts || {};
+      const attempts = room.resumeAttempts[ip] || { startedAt: now, count: 0 };
+      if (now - attempts.startedAt >= 60 * 1000) { attempts.startedAt = now; attempts.count = 0; }
+      if (attempts.count >= 30) return error("resume_rate_limited", "Demasiados intentos de recuperación. Espera un minuto.", 429);
+      attempts.count++;
+      room.resumeAttempts[ip] = attempts;
+      for (const key of Object.keys(room.resumeAttempts)) {
+        if (now - room.resumeAttempts[key].startedAt >= 5 * 60 * 1000) delete room.resumeAttempts[key];
+      }
+      const resumeIps = Object.keys(room.resumeAttempts);
+      if (resumeIps.length > 256) {
+        resumeIps.sort((a, b) => room.resumeAttempts[a].startedAt - room.resumeAttempts[b].startedAt);
+        for (let i = 0; i < resumeIps.length - 256; i++) delete room.resumeAttempts[resumeIps[i]];
+      }
+      const participant = room.participants.find(p => p.id === playerId);
+      await this.ctx.storage.put("room", room);
+      if (!participant || !participant.resumeHash || !constantTimeEqual(participant.resumeHash, await sha256Hex(resumeToken)))
+        return error("invalid_resume_credentials", "La sesión de recuperación no es válida.", 401);
+      if (participant.connected)
+        return error("session_still_connected", "La sesión ya tiene una conexión activa.", 409);
+      if (!participant.disconnectedAt || !participant.resumeUntil || participant.resumeUntil < now)
+        return error("resume_window_expired", "El tiempo para recuperar la llamada terminó.", 410);
+      if (!participant.host && !participant.verified && participant.verifyExpiresAt <= now)
+        return error("invitation_proof_expired", "La invitación pendiente caducó.", 410);
+
+      // Replace stale, unused resume tickets for this participant before issuing a fresh one.
+      for (const [hash, ticket] of Object.entries(room.pendingTickets || {})) {
+        if (ticket && ticket.playerId === playerId) delete room.pendingTickets[hash];
+      }
+      const ticket = base64Url(randomBytes(32));
+      room.pendingTickets[await sha256Hex(ticket)] = {
+        playerId,
+        expiresAt: Math.min(now + TICKET_TTL_MS, participant.resumeUntil),
+        resume: true,
+      };
+      await this.ctx.storage.put("room", room);
+      return json({ ok: true, ticket, expiresAt: room.expiresAt });
+    });
   }
 
   async closeRoom(input) {
@@ -293,28 +382,41 @@ export class RoomDurableObject extends DurableObject {
     }
 
     const participant = room.participants.find(p => p.id === ticketData.playerId);
-    if (!participant || participant.connected) return error("participant_not_found", "El participante ya no está disponible.", 409);
+    if (!participant || participant.connected) return error("participant_not_found", "El participante ya está conectado.", 409);
+    const resumed = ticketData.resume === true;
+    if (resumed && (!participant.disconnectedAt || !participant.resumeUntil || participant.resumeUntil < Date.now()))
+      return error("resume_window_expired", "El tiempo para recuperar la llamada terminó.", 410);
     delete room.pendingTickets[ticketHash];
     participant.connected = true;
     participant.connectedAt = Date.now();
+    participant.disconnectedAt = null;
+    participant.resumeUntil = null;
+    const connectionId = randomHex(16);
+    participant.sessionId = connectionId;
     await this.ctx.storage.put("room", room);
+    await this.scheduleReconnectAlarm(room);
 
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ playerId: participant.id });
+    server.serializeAttachment({ playerId: participant.id, connectionId });
 
     try {
       server.send(JSON.stringify({
         type: "welcome",
         roomId: room.id,
+        resumed,
         self: publicParticipant(participant),
         participants: room.participants.filter(p => p.connected && (p.host || p.verified)).map(publicParticipant),
         history: participant.verified || participant.host ? room.history.slice(-50) : [],
         serverTime: Date.now(),
       }));
     } catch (_) {}
+    if (resumed) {
+      this.broadcast({ type: "participant_resumed", playerId: participant.id, nickname: participant.nickname, host: !!participant.host, timestamp: Date.now() }, server);
+      this.broadcastParticipants();
+    }
 
     // New clients remain invisible to the room until the host validates an
     // end-to-end proof of invitation-token possession.
@@ -324,7 +426,8 @@ export class RoomDurableObject extends DurableObject {
   async webSocketMessage(ws, message) {
     const attachment = ws.deserializeAttachment() || {};
     const playerId = attachment.playerId;
-    if (!playerId) return;
+    const connectionId = attachment.connectionId;
+    if (!playerId || !connectionId) return;
 
     let text;
     if (typeof message === "string") text = message;
@@ -341,6 +444,12 @@ export class RoomDurableObject extends DurableObject {
       return;
     }
     if (!data || typeof data.type !== "string") return;
+    if (data.type === "leave") {
+      ws.serializeAttachment({ playerId, connectionId, leaving: true });
+      await this.removeParticipantPermanently(ws);
+      try { ws.close(1000, "Participant left"); } catch (_) {}
+      return;
+    }
 
     const now = Date.now();
     let rate = this.messageRates.get(ws);
@@ -358,7 +467,7 @@ export class RoomDurableObject extends DurableObject {
 
     const room = await this.ctx.storage.get("room");
     if (!room || room.closed) return;
-    const participant = room.participants.find(p => p.id === playerId && p.connected);
+    const participant = room.participants.find(p => p.id === playerId && p.connected && p.sessionId === connectionId);
     if (!participant) {
       try { ws.close(4001, "Participant no longer active"); } catch (_) {}
       return;
@@ -397,7 +506,7 @@ export class RoomDurableObject extends DurableObject {
         this.send(ws, { type: "error", code: "invitation_proof_required" });
         return;
       }
-      this.sendToParticipant(host.id, {
+      await this.sendToParticipant(host.id, {
         type: "signal",
         from: participant.id,
         fromName: participant.nickname,
@@ -429,7 +538,7 @@ export class RoomDurableObject extends DurableObject {
       if (!targetId || payloadText.length > MAX_SIGNAL_BYTES) return;
       const target = room.participants.find(p => p.id === targetId && p.connected && (p.host || p.verified));
       if (!target) return;
-      this.sendToParticipant(targetId, {
+      await this.sendToParticipant(targetId, {
         type: "signal",
         from: participant.id,
         fromName: participant.nickname,
@@ -445,7 +554,8 @@ export class RoomDurableObject extends DurableObject {
 
   async webSocketClose(ws, code, reason) {
     this.messageRates.delete(ws);
-    await this.removeParticipant(ws);
+    const attachment = ws.deserializeAttachment() || {};
+    if (!attachment.leaving) await this.markParticipantDisconnected(ws);
     if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) {
       try { ws.close(code, reason); } catch (_) {}
     }
@@ -453,7 +563,8 @@ export class RoomDurableObject extends DurableObject {
 
   async webSocketError(ws) {
     this.messageRates.delete(ws);
-    await this.removeParticipant(ws);
+    const attachment = ws.deserializeAttachment() || {};
+    if (!attachment.leaving) await this.markParticipantDisconnected(ws);
   }
 
   async verifyParticipant(hostPlayerId, memberId) {
@@ -492,29 +603,120 @@ export class RoomDurableObject extends DurableObject {
     });
   }
 
-  async removeParticipant(ws) {
+  async markParticipantDisconnected(ws) {
     const attachment = ws.deserializeAttachment() || {};
     const playerId = attachment.playerId;
+    const connectionId = attachment.connectionId;
+    if (!playerId || !connectionId) return;
+    const suspended = await this.ctx.blockConcurrencyWhile(async () => {
+      const room = await this.ctx.storage.get("room");
+      if (!room || room.closed) return null;
+      const participant = room.participants.find(p => p.id === playerId);
+      if (!participant || participant.sessionId !== connectionId || !participant.connected) return null;
+      const now = Date.now();
+      participant.connected = false;
+      participant.disconnectedAt = now;
+      participant.resumeUntil = now + RECONNECT_GRACE_MS;
+      participant.sessionId = null;
+      await this.ctx.storage.put("room", room);
+      await this.scheduleReconnectAlarm(room);
+      return participant;
+    });
+    if (!suspended) return;
+    if (suspended.host || suspended.verified) {
+      this.broadcast({
+        type: "participant_suspended",
+        playerId,
+        nickname: suspended.nickname,
+        host: !!suspended.host,
+        resumeUntil: suspended.resumeUntil,
+        timestamp: Date.now(),
+      });
+      this.broadcastParticipants();
+    }
+  }
+
+  async removeParticipantPermanently(ws) {
+    const attachment = ws.deserializeAttachment() || {};
+    const playerId = attachment.playerId;
+    const connectionId = attachment.connectionId;
     if (!playerId) return;
     const removed = await this.ctx.blockConcurrencyWhile(async () => {
       const room = await this.ctx.storage.get("room");
       if (!room) return null;
-      const index = room.participants.findIndex(p => p.id === playerId);
+      const index = room.participants.findIndex(p => p.id === playerId && (!connectionId || p.sessionId === connectionId));
       if (index < 0) return null;
       const participant = room.participants[index];
       room.participants.splice(index, 1);
       if (participant.host || participant.verified) room.history = [];
       await this.ctx.storage.put("room", room);
+      await this.scheduleReconnectAlarm(room);
       return participant;
     });
     if (!removed) return;
-    if (removed.host || removed.verified) {
-      if (!(await this.ctx.storage.get("room"))?.closed) {
-        this.broadcast({ type: "chat_cleared", reason: "participant_left", playerId, nickname: removed.nickname, timestamp: Date.now() });
+    if (removed.host) {
+      const room = await this.ctx.storage.get("room");
+      if (room && !room.closed) {
+        room.closed = true;
+        room.closedAt = Date.now();
+        room.history = [];
+        await this.ctx.storage.put("room", room);
+        this.broadcast({ type: "chat_cleared", reason: "host_left", timestamp: Date.now() });
+        this.broadcast({ type: "room_closed", reason: "host_left" });
+        for (const socket of this.ctx.getWebSockets()) { try { socket.close(4001, "Host left"); } catch (_) {} }
       }
+      return;
+    }
+    if (removed.verified) {
+      this.broadcast({ type: "chat_cleared", reason: "participant_left", playerId, nickname: removed.nickname, timestamp: Date.now() });
       this.broadcast({ type: "participant_left", playerId, nickname: removed.nickname, timestamp: Date.now() });
       this.broadcastParticipants();
     }
+  }
+
+  async scheduleReconnectAlarm(room) {
+    const pending = (room.participants || [])
+      .filter(p => !p.connected && p.resumeUntil && p.resumeUntil > Date.now())
+      .map(p => p.resumeUntil);
+    if (pending.length) await this.ctx.storage.setAlarm(Math.min.apply(null, pending));
+    else {
+      try { await this.ctx.storage.deleteAlarm(); } catch (_) {}
+    }
+  }
+
+  async alarm() {
+    const now = Date.now();
+    const expired = await this.ctx.blockConcurrencyWhile(async () => {
+      const room = await this.ctx.storage.get("room");
+      if (!room || room.closed) return { hostExpired: false, removed: [] };
+      const removed = room.participants.filter(p => !p.connected && p.resumeUntil && p.resumeUntil <= now);
+      if (!removed.length) { await this.scheduleReconnectAlarm(room); return { hostExpired: false, removed: [] }; }
+      const hostExpired = removed.some(p => p.host);
+      room.participants = room.participants.filter(p => !removed.some(r => r.id === p.id));
+      if (hostExpired) {
+        room.closed = true;
+        room.closedAt = now;
+        room.history = [];
+      } else if (removed.some(p => p.verified)) {
+        room.history = [];
+      }
+      await this.ctx.storage.put("room", room);
+      await this.scheduleReconnectAlarm(room);
+      return { hostExpired, removed };
+    });
+    if (expired.hostExpired) {
+      this.broadcast({ type: "chat_cleared", reason: "host_timeout", timestamp: now });
+      this.broadcast({ type: "room_closed", reason: "host_timeout" });
+      for (const ws of this.ctx.getWebSockets()) { try { ws.close(4001, "Host reconnect timeout"); } catch (_) {} }
+      return;
+    }
+    for (const participant of expired.removed) {
+      if (participant.verified) {
+        this.broadcast({ type: "chat_cleared", reason: "participant_timeout", playerId: participant.id, nickname: participant.nickname, timestamp: now });
+        this.broadcast({ type: "participant_left", playerId: participant.id, nickname: participant.nickname, timestamp: now });
+      }
+    }
+    if (expired.removed.length) this.broadcastParticipants();
   }
 
   broadcastParticipants() {
@@ -537,11 +739,15 @@ export class RoomDurableObject extends DurableObject {
     }
   }
 
-  sendToParticipant(playerId, payload) {
+  async sendToParticipant(playerId, payload) {
+    const room = await this.ctx.storage.get("room");
+    if (!room || room.closed) return;
+    const participant = room.participants.find(p => p.id === playerId && p.connected && (p.host || p.verified));
+    if (!participant || !participant.sessionId) return;
     const encoded = JSON.stringify(payload);
     for (const ws of this.ctx.getWebSockets()) {
       const attachment = ws.deserializeAttachment() || {};
-      if (attachment.playerId === playerId) {
+      if (attachment.playerId === playerId && attachment.connectionId === participant.sessionId) {
         try { ws.send(encoded); } catch (_) {}
       }
     }
@@ -568,12 +774,13 @@ async function createRoom(request, env, url) {
   const ownerHash = await sha256Hex(ownerKey);
   const playerId = randomHex(8);
   const ticket = base64Url(randomBytes(32));
+  const resumeToken = base64Url(randomBytes(32));
 
   const stub = getRoomStub(env, roomId);
   const response = await stub.fetch("https://room.internal/internal/create", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ roomId, nickname, ownerHash, playerId, ticket }),
+    body: JSON.stringify({ roomId, nickname, ownerHash, playerId, ticket, resumeToken }),
   });
   const result = await response.json();
   if (!response.ok || !result.ok) return json(result, response.status);
@@ -586,6 +793,7 @@ async function createRoom(request, env, url) {
     ownerKey,
     playerId,
     ticket,
+    resumeToken,
     wsUrl,
     maxParticipants: MAX_PARTICIPANTS,
     expiresAt: result.expiresAt,
@@ -600,13 +808,14 @@ async function joinRoom(request, env, url) {
   const nickname = cleanNickname(body.nickname);
   const playerId = randomHex(8);
   const ticket = base64Url(randomBytes(32));
+  const resumeToken = base64Url(randomBytes(32));
   const stub = getRoomStub(env, roomId);
   const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
 
   const response = await stub.fetch("https://room.internal/internal/join", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ nickname, playerId, ticket, clientIp }),
+    body: JSON.stringify({ nickname, playerId, ticket, resumeToken, clientIp }),
   });
   const result = await response.json();
   if (!response.ok || !result.ok) return json(result, response.status);
@@ -617,6 +826,7 @@ async function joinRoom(request, env, url) {
     roomId,
     playerId: result.playerId,
     ticket: result.ticket,
+    resumeToken,
     wsUrl: makeWebSocketUrl(url, roomId, result.ticket),
     maxParticipants: MAX_PARTICIPANTS,
     expiresAt: result.expiresAt,
@@ -697,6 +907,7 @@ function publicParticipant(p) {
     id: p.id,
     nickname: p.nickname,
     host: !!p.host,
+    verified: !!p.verified,
     muted: !!p.muted,
     activity: p.activity || "",
     connected: !!p.connected,
