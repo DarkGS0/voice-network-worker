@@ -1,9 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 
-const API_VERSION = "1.0.5";
+const API_VERSION = "1.0.7";
 const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
 const TICKET_TTL_MS = 60 * 1000;
 const RECONNECT_GRACE_MS = 45 * 1000;
+const HEARTBEAT_TIMEOUT_MS = 35 * 1000;
 const MAX_PARTICIPANTS = 4;
 const MAX_CHAT_LENGTH = 4096;
 const MAX_SIGNAL_BYTES = 12000;
@@ -184,43 +185,46 @@ export class RoomDurableObject extends DurableObject {
   }
 
   async createRoom(input) {
-    const existing = await this.ctx.storage.get("room");
-    if (existing && !existing.closed && existing.expiresAt > Date.now()) {
-      return error("room_already_exists", "Esta sala ya existe.", 409);
-    }
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const existing = await this.ctx.storage.get("room");
+      if (existing && !existing.closed && existing.expiresAt > Date.now()) {
+        return error("room_already_exists", "Esta sala ya existe.", 409);
+      }
 
-    const now = Date.now();
-    const host = {
-      id: input.playerId,
-      nickname: cleanNickname(input.nickname),
-      host: true,
-      connected: false,
-      verified: true,
-      muted: false,
-      activity: "",
-      joinedAt: now,
-      resumeHash: await sha256Hex(input.resumeToken),
-      disconnectedAt: null,
-      resumeUntil: null,
-      sessionId: null,
-    };
-    const room = {
-      id: input.roomId,
-      ownerHash: input.ownerHash,
-      createdAt: now,
-      expiresAt: now + ROOM_TTL_MS,
-      closed: false,
-      participants: [host],
-      history: [],
-      pendingTickets: {},
-      joinAttempts: {},
-    };
+      const now = Date.now();
+      const host = {
+        id: input.playerId,
+        nickname: cleanNickname(input.nickname),
+        host: true,
+        connected: false,
+        verified: true,
+        muted: false,
+        activity: "",
+        joinedAt: now,
+        lastHeartbeatAt: now,
+        resumeHash: await sha256Hex(input.resumeToken),
+        disconnectedAt: null,
+        resumeUntil: null,
+        sessionId: null,
+      };
+      const room = {
+        id: input.roomId,
+        ownerHash: input.ownerHash,
+        createdAt: now,
+        expiresAt: now + ROOM_TTL_MS,
+        closed: false,
+        participants: [host],
+        history: [],
+        pendingTickets: {},
+        joinAttempts: {},
+        resumeAttempts: {},
+      };
 
-    const ticketHash = await sha256Hex(input.ticket);
-    room.pendingTickets[ticketHash] = { playerId: host.id, expiresAt: now + TICKET_TTL_MS };
-    await this.ctx.storage.put("room", room);
-
-    return json({ ok: true, playerId: host.id, ticket: input.ticket, expiresAt: room.expiresAt });
+      const ticketHash = await sha256Hex(input.ticket);
+      room.pendingTickets[ticketHash] = { playerId: host.id, expiresAt: now + TICKET_TTL_MS };
+      await this.ctx.storage.put("room", room);
+      return json({ ok: true, playerId: host.id, ticket: input.ticket, expiresAt: room.expiresAt });
+    });
   }
 
   async joinRoom(input) {
@@ -276,6 +280,7 @@ export class RoomDurableObject extends DurableObject {
       muted: false,
       activity: "",
       joinedAt: now,
+      lastHeartbeatAt: now,
       resumeHash: await sha256Hex(input.resumeToken),
       disconnectedAt: null,
       resumeUntil: null,
@@ -341,21 +346,26 @@ export class RoomDurableObject extends DurableObject {
   }
 
   async closeRoom(input) {
-    const room = await this.ctx.storage.get("room");
-    if (!room || room.closed) return json({ ok: true, closed: true });
     const ownerHash = await sha256Hex(String(input.ownerKey || ""));
-    if (!constantTimeEqual(room.ownerHash, ownerHash)) {
-      return error("invalid_owner_key", "No tienes permiso para cerrar esta sala.", 403);
-    }
-    room.closed = true;
-    room.closedAt = Date.now();
-    // Chat history belongs only to the active room session. Do not retain it after close.
-    room.history = [];
-    await this.ctx.storage.put("room", room);
-    this.broadcast({ type: "chat_cleared", reason: "room_closed", timestamp: Date.now() });
-    this.broadcast({ type: "room_closed", reason: "host_closed" });
-    for (const ws of this.ctx.getWebSockets()) {
-      try { ws.close(4001, "Room closed"); } catch (_) {}
+    const outcome = await this.ctx.blockConcurrencyWhile(async () => {
+      const room = await this.ctx.storage.get("room");
+      if (!room || room.closed) return { closed: true, changed: false };
+      if (!constantTimeEqual(room.ownerHash, ownerHash)) return { denied: true };
+      room.closed = true;
+      room.closedAt = Date.now();
+      room.history = [];
+      room.pendingTickets = {};
+      await this.ctx.storage.put("room", room);
+      try { await this.ctx.storage.deleteAlarm(); } catch (_) {}
+      return { closed: true, changed: true };
+    });
+    if (outcome.denied) return error("invalid_owner_key", "No tienes permiso para cerrar esta sala.", 403);
+    if (outcome.changed) {
+      this.broadcast({ type: "chat_cleared", reason: "room_closed", timestamp: Date.now() });
+      this.broadcast({ type: "room_closed", reason: "host_closed" });
+      for (const ws of this.ctx.getWebSockets()) {
+        try { ws.close(4001, "Room closed"); } catch (_) {}
+      }
     }
     return json({ ok: true, closed: true });
   }
@@ -389,6 +399,7 @@ export class RoomDurableObject extends DurableObject {
     delete room.pendingTickets[ticketHash];
     participant.connected = true;
     participant.connectedAt = Date.now();
+    participant.lastHeartbeatAt = participant.connectedAt;
     participant.disconnectedAt = null;
     participant.resumeUntil = null;
     const connectionId = randomHex(16);
@@ -415,7 +426,7 @@ export class RoomDurableObject extends DurableObject {
     } catch (_) {}
     if (resumed) {
       this.broadcast({ type: "participant_resumed", playerId: participant.id, nickname: participant.nickname, host: !!participant.host, timestamp: Date.now() }, server);
-      this.broadcastParticipants();
+      await this.broadcastParticipants();
     }
 
     // New clients remain invisible to the room until the host validates an
@@ -473,8 +484,17 @@ export class RoomDurableObject extends DurableObject {
       return;
     }
     if (!participant.host && !participant.verified && participant.verifyExpiresAt <= now) {
-      room.participants = room.participants.filter(p => p.id !== playerId);
-      await this.ctx.storage.put("room", room);
+      const expiredRemoved = await this.ctx.blockConcurrencyWhile(async () => {
+        const currentRoom = await this.ctx.storage.get("room");
+        if (!currentRoom || currentRoom.closed) return false;
+        const index = currentRoom.participants.findIndex(p => p.id === playerId && p.sessionId === connectionId && !p.host && !p.verified && p.verifyExpiresAt <= Date.now());
+        if (index < 0) return false;
+        currentRoom.participants.splice(index, 1);
+        await this.ctx.storage.put("room", currentRoom);
+        await this.scheduleReconnectAlarm(currentRoom);
+        return true;
+      });
+      if (expiredRemoved) await this.broadcastParticipants();
       try { ws.close(4001, "Invitation proof expired"); } catch (_) {}
       return;
     }
@@ -485,10 +505,10 @@ export class RoomDurableObject extends DurableObject {
         return;
       }
       const memberId = String(data.playerId || "");
-      const verified = await this.verifyParticipant(playerId, memberId);
+      const verified = await this.verifyParticipant(playerId, connectionId, memberId);
       if (verified) {
         this.broadcast({ type: "participant_joined", participant: verified }, ws);
-        this.broadcastParticipants();
+        await this.broadcastParticipants();
       }
       return;
     }
@@ -506,17 +526,29 @@ export class RoomDurableObject extends DurableObject {
         this.send(ws, { type: "error", code: "invitation_proof_required" });
         return;
       }
-      await this.sendToParticipant(host.id, {
-        type: "signal",
-        from: participant.id,
-        fromName: participant.nickname,
-        payload: { kind: "call-proof", proof: proofText },
-        timestamp: Date.now(),
-      });
+      await this.routeSignal(playerId, connectionId, host.id, { kind: "call-proof", proof: proofText });
       return;
     }
 
     if (data.type === "ping") {
+      // Re-read under the DO lock. The room object read near the start of this
+      // handler may be stale if a concurrent alarm/resume updated the room.
+      const heartbeatAccepted = await this.ctx.blockConcurrencyWhile(async () => {
+        const currentRoom = await this.ctx.storage.get("room");
+        if (!currentRoom || currentRoom.closed) return false;
+        const currentParticipant = currentRoom.participants.find(p =>
+          p.id === playerId && p.connected && p.sessionId === connectionId
+        );
+        if (!currentParticipant) return false;
+        currentParticipant.lastHeartbeatAt = Date.now();
+        await this.ctx.storage.put("room", currentRoom);
+        await this.scheduleReconnectAlarm(currentRoom);
+        return true;
+      });
+      if (!heartbeatAccepted) {
+        try { ws.close(4001, "Participant session expired"); } catch (_) {}
+        return;
+      }
       this.send(ws, { type: "pong", time: Date.now(), echo: data.time || null });
       return;
     }
@@ -527,8 +559,11 @@ export class RoomDurableObject extends DurableObject {
         this.send(ws, { type: "error", code: "encrypted_chat_required" });
         return;
       }
-      const entry = await this.appendChat(playerId, chatText);
+      const entry = await this.appendChat(playerId, connectionId, chatText);
       if (entry) this.broadcast(entry);
+      else {
+        try { ws.close(4001, "Participant session is no longer active"); } catch (_) {}
+      }
       return;
     }
 
@@ -538,13 +573,7 @@ export class RoomDurableObject extends DurableObject {
       if (!targetId || payloadText.length > MAX_SIGNAL_BYTES) return;
       const target = room.participants.find(p => p.id === targetId && p.connected && (p.host || p.verified));
       if (!target) return;
-      await this.sendToParticipant(targetId, {
-        type: "signal",
-        from: participant.id,
-        fromName: participant.nickname,
-        payload: data.payload ?? null,
-        timestamp: Date.now(),
-      });
+      await this.routeSignal(playerId, connectionId, targetId, data.payload ?? null);
       return;
     }
 
@@ -567,11 +596,11 @@ export class RoomDurableObject extends DurableObject {
     if (!attachment.leaving) await this.markParticipantDisconnected(ws);
   }
 
-  async verifyParticipant(hostPlayerId, memberId) {
+  async verifyParticipant(hostPlayerId, hostConnectionId, memberId) {
     return this.ctx.blockConcurrencyWhile(async () => {
       const room = await this.ctx.storage.get("room");
       if (!room || room.closed) return null;
-      const host = room.participants.find(p => p.id === hostPlayerId && p.host && p.connected && p.verified);
+      const host = room.participants.find(p => p.id === hostPlayerId && p.host && p.connected && p.sessionId === hostConnectionId && p.verified);
       const target = room.participants.find(p => p.id === memberId && p.connected && !p.host && !p.verified);
       if (!host || !target || target.verifyExpiresAt <= Date.now()) return null;
       target.verified = true;
@@ -582,11 +611,11 @@ export class RoomDurableObject extends DurableObject {
     });
   }
 
-  async appendChat(playerId, chatText) {
+  async appendChat(playerId, connectionId, chatText) {
     return this.ctx.blockConcurrencyWhile(async () => {
       const room = await this.ctx.storage.get("room");
       if (!room || room.closed) return null;
-      const participant = room.participants.find(p => p.id === playerId && p.connected && (p.host || p.verified));
+      const participant = room.participants.find(p => p.id === playerId && p.connected && p.sessionId === connectionId && (p.host || p.verified));
       if (!participant) return null;
       const entry = {
         type: "chat",
@@ -632,7 +661,7 @@ export class RoomDurableObject extends DurableObject {
         resumeUntil: suspended.resumeUntil,
         timestamp: Date.now(),
       });
-      this.broadcastParticipants();
+      await this.broadcastParticipants();
     }
   }
 
@@ -641,7 +670,7 @@ export class RoomDurableObject extends DurableObject {
     const playerId = attachment.playerId;
     const connectionId = attachment.connectionId;
     if (!playerId) return;
-    const removed = await this.ctx.blockConcurrencyWhile(async () => {
+    const outcome = await this.ctx.blockConcurrencyWhile(async () => {
       const room = await this.ctx.storage.get("room");
       if (!room) return null;
       const index = room.participants.findIndex(p => p.id === playerId && (!connectionId || p.sessionId === connectionId));
@@ -649,18 +678,22 @@ export class RoomDurableObject extends DurableObject {
       const participant = room.participants[index];
       room.participants.splice(index, 1);
       if (participant.host || participant.verified) room.history = [];
-      await this.ctx.storage.put("room", room);
-      await this.scheduleReconnectAlarm(room);
-      return participant;
-    });
-    if (!removed) return;
-    if (removed.host) {
-      const room = await this.ctx.storage.get("room");
-      if (room && !room.closed) {
+      let hostClosed = false;
+      if (participant.host && !room.closed) {
         room.closed = true;
         room.closedAt = Date.now();
         room.history = [];
-        await this.ctx.storage.put("room", room);
+        room.pendingTickets = {};
+        hostClosed = true;
+      }
+      await this.ctx.storage.put("room", room);
+      await this.scheduleReconnectAlarm(room);
+      return { participant, hostClosed };
+    });
+    if (!outcome) return;
+    const removed = outcome.participant;
+    if (removed.host) {
+      if (outcome.hostClosed) {
         this.broadcast({ type: "chat_cleared", reason: "host_left", timestamp: Date.now() });
         this.broadcast({ type: "room_closed", reason: "host_left" });
         for (const socket of this.ctx.getWebSockets()) { try { socket.close(4001, "Host left"); } catch (_) {} }
@@ -670,65 +703,127 @@ export class RoomDurableObject extends DurableObject {
     if (removed.verified) {
       this.broadcast({ type: "chat_cleared", reason: "participant_left", playerId, nickname: removed.nickname, timestamp: Date.now() });
       this.broadcast({ type: "participant_left", playerId, nickname: removed.nickname, timestamp: Date.now() });
-      this.broadcastParticipants();
+      await this.broadcastParticipants();
     }
   }
 
   async scheduleReconnectAlarm(room) {
-    const pending = (room.participants || [])
-      .filter(p => !p.connected && p.resumeUntil && p.resumeUntil > Date.now())
-      .map(p => p.resumeUntil);
-    if (pending.length) await this.ctx.storage.setAlarm(Math.min.apply(null, pending));
+    const now = Date.now();
+    const deadlines = [];
+    for (const participant of room.participants || []) {
+      if (participant.connected) {
+        const lastHeartbeat = participant.lastHeartbeatAt || participant.connectedAt || participant.joinedAt || now;
+        deadlines.push(lastHeartbeat + HEARTBEAT_TIMEOUT_MS);
+      } else if (participant.resumeUntil && participant.resumeUntil > now) {
+        deadlines.push(participant.resumeUntil);
+      } else if (!participant.host && !participant.verified && participant.verifyExpiresAt > now) {
+        deadlines.push(participant.verifyExpiresAt);
+      }
+    }
+    if (deadlines.length) await this.ctx.storage.setAlarm(Math.min.apply(null, deadlines));
     else {
       try { await this.ctx.storage.deleteAlarm(); } catch (_) {}
     }
   }
 
   async alarm() {
-    const now = Date.now();
-    const expired = await this.ctx.blockConcurrencyWhile(async () => {
+    const outcome = await this.ctx.blockConcurrencyWhile(async () => {
+      const now = Date.now();
       const room = await this.ctx.storage.get("room");
-      if (!room || room.closed) return { hostExpired: false, removed: [] };
-      const removed = room.participants.filter(p => !p.connected && p.resumeUntil && p.resumeUntil <= now);
-      if (!removed.length) { await this.scheduleReconnectAlarm(room); return { hostExpired: false, removed: [] }; }
+      if (!room || room.closed) return { now, hostExpired: false, removed: [], suspended: [] };
+
+      const suspended = [];
+      for (const participant of room.participants) {
+        if (!participant.connected) continue;
+        const lastHeartbeat = participant.lastHeartbeatAt || participant.connectedAt || participant.joinedAt || now;
+        if (now - lastHeartbeat < HEARTBEAT_TIMEOUT_MS) continue;
+        suspended.push({
+          id: participant.id,
+          nickname: participant.nickname,
+          host: !!participant.host,
+          connectionId: participant.sessionId,
+          resumeUntil: now + RECONNECT_GRACE_MS,
+        });
+        participant.connected = false;
+        participant.disconnectedAt = now;
+        participant.resumeUntil = now + RECONNECT_GRACE_MS;
+        participant.sessionId = null;
+      }
+
+      // Unverified invitations expire independently; they must not occupy the
+      // room's single pending-invitation slot forever.
+      const removed = room.participants.filter(p =>
+        (!p.connected && p.resumeUntil && p.resumeUntil <= now) ||
+        (!p.host && !p.verified && p.verifyExpiresAt && p.verifyExpiresAt <= now)
+      );
+      const removedIds = new Set(removed.map(p => p.id));
       const hostExpired = removed.some(p => p.host);
-      room.participants = room.participants.filter(p => !removed.some(r => r.id === p.id));
-      if (hostExpired) {
-        room.closed = true;
-        room.closedAt = now;
-        room.history = [];
-      } else if (removed.some(p => p.verified)) {
-        room.history = [];
+      if (removed.length) {
+        room.participants = room.participants.filter(p => !removedIds.has(p.id));
+        if (hostExpired) {
+          room.closed = true;
+          room.closedAt = now;
+          room.history = [];
+        } else if (removed.some(p => p.verified)) {
+          room.history = [];
+        }
       }
       await this.ctx.storage.put("room", room);
       await this.scheduleReconnectAlarm(room);
-      return { hostExpired, removed };
+      return { now, hostExpired, removed, suspended };
     });
-    if (expired.hostExpired) {
+    const now = outcome.now || Date.now();
+
+    // Tell active clients immediately that a peer is temporarily unavailable.
+    // Close the dead/half-open socket so its client can use the 45-second resume
+    // path instead of remaining marked connected indefinitely.
+    if (outcome.suspended.length) {
+      for (const item of outcome.suspended) {
+        this.broadcast({
+          type: "participant_suspended",
+          playerId: item.id,
+          nickname: item.nickname,
+          host: item.host,
+          resumeUntil: item.resumeUntil,
+          timestamp: now,
+          reason: "heartbeat_timeout",
+        });
+      }
+      const staleSessions = new Set(outcome.suspended
+        .filter(item => item.connectionId)
+        .map(item => item.id + ":" + item.connectionId));
+      for (const ws of this.ctx.getWebSockets()) {
+        const attachment = ws.deserializeAttachment() || {};
+        if (staleSessions.has(String(attachment.playerId || "") + ":" + String(attachment.connectionId || ""))) {
+          try { ws.close(4000, "Heartbeat timeout"); } catch (_) {}
+        }
+      }
+      await this.broadcastParticipants();
+    }
+
+    if (outcome.hostExpired) {
       this.broadcast({ type: "chat_cleared", reason: "host_timeout", timestamp: now });
       this.broadcast({ type: "room_closed", reason: "host_timeout" });
       for (const ws of this.ctx.getWebSockets()) { try { ws.close(4001, "Host reconnect timeout"); } catch (_) {} }
       return;
     }
-    for (const participant of expired.removed) {
+    for (const participant of outcome.removed) {
       if (participant.verified) {
         this.broadcast({ type: "chat_cleared", reason: "participant_timeout", playerId: participant.id, nickname: participant.nickname, timestamp: now });
         this.broadcast({ type: "participant_left", playerId: participant.id, nickname: participant.nickname, timestamp: now });
       }
     }
-    if (expired.removed.length) this.broadcastParticipants();
+    if (outcome.removed.length) await this.broadcastParticipants();
   }
 
-  broadcastParticipants() {
-    this.ctx.storage.get("room").then(room => {
-      if (!room) return;
-      this.broadcast({
-        type: "participants",
-        count: room.participants.filter(p => p.connected && (p.host || p.verified)).length,
-        max: MAX_PARTICIPANTS,
-        participants: room.participants.filter(p => p.connected && (p.host || p.verified)).map(publicParticipant),
-      });
-    }).catch(() => {});
+  async broadcastParticipants() {
+    // Callers may already be running inside blockConcurrencyWhile (for example
+    // the initial WebSocket resume path), so this read deliberately does not
+    // enter a second DO critical section.
+    const room = await this.ctx.storage.get("room");
+    if (!room || room.closed) return;
+    const participants = room.participants.filter(p => p.connected && (p.host || p.verified)).map(publicParticipant);
+    this.broadcast({ type: "participants", count: participants.length, max: MAX_PARTICIPANTS, participants });
   }
 
   broadcast(payload, except) {
@@ -739,18 +834,37 @@ export class RoomDurableObject extends DurableObject {
     }
   }
 
-  async sendToParticipant(playerId, payload) {
-    const room = await this.ctx.storage.get("room");
-    if (!room || room.closed) return;
-    const participant = room.participants.find(p => p.id === playerId && p.connected && (p.host || p.verified));
-    if (!participant || !participant.sessionId) return;
-    const encoded = JSON.stringify(payload);
-    for (const ws of this.ctx.getWebSockets()) {
-      const attachment = ws.deserializeAttachment() || {};
-      if (attachment.playerId === playerId && attachment.connectionId === participant.sessionId) {
-        try { ws.send(encoded); } catch (_) {}
+  async routeSignal(fromPlayerId, fromConnectionId, targetPlayerId, payload) {
+    // Validate the sending socket and target session together. A socket that
+    // was replaced by a resumed connection must not keep sending signals.
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const room = await this.ctx.storage.get("room");
+      if (!room || room.closed) return false;
+      const sender = room.participants.find(p =>
+        p.id === fromPlayerId && p.connected && p.sessionId === fromConnectionId
+      );
+      const target = room.participants.find(p =>
+        p.id === targetPlayerId && p.connected && (p.host || p.verified) && p.sessionId
+      );
+      if (!sender || !target) return false;
+      if (!sender.host && !sender.verified && (payload == null || payload.kind !== "call-proof" || !target.host))
+        return false;
+
+      const encoded = JSON.stringify({
+        type: "signal",
+        from: sender.id,
+        fromName: sender.nickname,
+        payload,
+        timestamp: Date.now(),
+      });
+      for (const ws of this.ctx.getWebSockets()) {
+        const attachment = ws.deserializeAttachment() || {};
+        if (attachment.playerId === targetPlayerId && attachment.connectionId === target.sessionId) {
+          try { ws.send(encoded); return true; } catch (_) { return false; }
+        }
       }
-    }
+      return false;
+    });
   }
 
   send(ws, payload) {
@@ -896,9 +1010,17 @@ function cleanupPending(room, now) {
   for (const [hash, ticket] of Object.entries(room.pendingTickets || {})) {
     if (!ticket || ticket.expiresAt <= now) {
       delete room.pendingTickets[hash];
-      room.participants = room.participants.filter(p => p.id !== (ticket && ticket.playerId));
+      if (ticket && ticket.playerId) {
+        const pending = room.participants.find(p => p.id === ticket.playerId);
+        if (pending && !pending.host && !pending.verified && !pending.connected &&
+            pending.verifyExpiresAt && pending.verifyExpiresAt <= now) {
+          room.participants = room.participants.filter(p => p.id !== pending.id);
+        }
+      }
     }
   }
+  // Verification expiry is independent from ticket expiry. Hosts and verified
+  // members are never removed by stale join-ticket cleanup.
   room.participants = room.participants.filter(p => p.host || p.verified || !p.verifyExpiresAt || p.verifyExpiresAt > now);
 }
 
