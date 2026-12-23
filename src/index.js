@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 
-const API_VERSION = "1.0.7";
+const API_VERSION = "1.0.8";
 const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
 const TICKET_TTL_MS = 60 * 1000;
 const RECONNECT_GRACE_MS = 45 * 1000;
@@ -9,6 +9,7 @@ const MAX_PARTICIPANTS = 4;
 const MAX_CHAT_LENGTH = 4096;
 const MAX_SIGNAL_BYTES = 12000;
 const MAX_CHAT_RATE = 12;
+const MAX_TYPING_RATE = 8;
 const CHAT_RATE_WINDOW_MS = 10000;
 const MAX_WS_MESSAGES_PER_WINDOW = 100;
 const WS_RATE_WINDOW_MS = 10000;
@@ -465,12 +466,13 @@ export class RoomDurableObject extends DurableObject {
     const now = Date.now();
     let rate = this.messageRates.get(ws);
     if (!rate || now - rate.startedAt >= WS_RATE_WINDOW_MS) {
-      rate = { startedAt: now, total: 0, chat: 0 };
+      rate = { startedAt: now, total: 0, chat: 0, typing: 0 };
       this.messageRates.set(ws, rate);
     }
     rate.total++;
     if (data.type === "chat") rate.chat++;
-    if (rate.total > MAX_WS_MESSAGES_PER_WINDOW || rate.chat > MAX_CHAT_RATE) {
+    if (data.type === "typing") rate.typing++;
+    if (rate.total > MAX_WS_MESSAGES_PER_WINDOW || rate.chat > MAX_CHAT_RATE || rate.typing > MAX_TYPING_RATE) {
       this.send(ws, { type: "error", code: "rate_limited" });
       try { ws.close(4008, "Rate limited"); } catch (_) {}
       return;
@@ -550,6 +552,22 @@ export class RoomDurableObject extends DurableObject {
         return;
       }
       this.send(ws, { type: "pong", time: Date.now(), echo: data.time || null });
+      return;
+    }
+
+    if (data.type === "typing") {
+      if (typeof data.active !== "boolean") {
+        this.send(ws, { type: "error", code: "invalid_typing_status" });
+        return;
+      }
+      // Typing presence is transient metadata only: it is never written to room history.
+      this.broadcastTyping({
+        type: "typing",
+        playerId: participant.id,
+        nickname: participant.nickname,
+        active: data.active,
+        timestamp: now,
+      }, ws, room);
       return;
     }
 
@@ -824,6 +842,19 @@ export class RoomDurableObject extends DurableObject {
     if (!room || room.closed) return;
     const participants = room.participants.filter(p => p.connected && (p.host || p.verified)).map(publicParticipant);
     this.broadcast({ type: "participants", count: participants.length, max: MAX_PARTICIPANTS, participants });
+  }
+
+  broadcastTyping(payload, except, room) {
+    const encoded = JSON.stringify(payload);
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === except) continue;
+      const attachment = socket.deserializeAttachment() || {};
+      const recipient = (room.participants || []).find(p =>
+        p.id === attachment.playerId && p.connected && p.sessionId === attachment.connectionId && (p.host || p.verified)
+      );
+      if (!recipient) continue;
+      try { socket.send(encoded); } catch (_) {}
+    }
   }
 
   broadcast(payload, except) {
