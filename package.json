@@ -10,5 +10,5 @@
   "dependencies": {
     "wrangler": "4.175.0"
   },
-  "version": "1.0.9"
+  "version": "1.1.0"
 }

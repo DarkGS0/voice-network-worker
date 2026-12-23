@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 
-const API_VERSION = "1.0.9";
+const API_VERSION = "1.1.0";
 const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
 const TICKET_TTL_MS = 60 * 1000;
 const RECONNECT_GRACE_MS = 45 * 1000;
@@ -624,6 +624,60 @@ export class RoomDurableObject extends DurableObject {
       return;
     }
 
+    if (data.type === "kick") {
+      if (!participant.host) {
+        this.send(ws, { type: "error", code: "host_only" });
+        return;
+      }
+      const targetPlayerId = String(data.playerId || "");
+      if (!/^[a-f0-9]{16}$/.test(targetPlayerId) || targetPlayerId === playerId) {
+        this.send(ws, { type: "error", code: "invalid_kick_target" });
+        return;
+      }
+      const kicked = await this.kickParticipant(playerId, connectionId, targetPlayerId);
+      if (!kicked) {
+        this.send(ws, { type: "error", code: "kick_target_not_found" });
+        return;
+      }
+
+      // Send a one-way removal notice to the exact active connection before
+      // closing it. The member is already removed from durable room state, so
+      // the old resume token cannot restore this session.
+      let targetSocket = null;
+      for (const candidate of this.ctx.getWebSockets()) {
+        const targetAttachment = candidate.deserializeAttachment() || {};
+        if (targetAttachment.playerId === kicked.participant.id &&
+            targetAttachment.connectionId === kicked.connectionId) {
+          targetSocket = candidate;
+          break;
+        }
+      }
+      if (targetSocket) {
+        this.send(targetSocket, {
+          type: "kicked",
+          nickname: kicked.participant.nickname,
+          message: "Te han expulsado de la sala.",
+          timestamp: Date.now(),
+        });
+        targetSocket.serializeAttachment({
+          playerId: kicked.participant.id,
+          connectionId: kicked.connectionId,
+          leaving: true,
+        });
+        try { targetSocket.close(4003, "Removed by room host"); } catch (_) {}
+      }
+
+      this.broadcast({
+        type: "participant_left",
+        playerId: kicked.participant.id,
+        nickname: kicked.participant.nickname,
+        reason: "kicked",
+        timestamp: Date.now(),
+      }, targetSocket || null);
+      await this.broadcastParticipants();
+      return;
+    }
+
     if (data.type === "member_verified") {
       if (!participant.host) {
         this.send(ws, { type: "error", code: "host_only" });
@@ -737,6 +791,32 @@ export class RoomDurableObject extends DurableObject {
     this.messageRates.delete(ws);
     const attachment = ws.deserializeAttachment() || {};
     if (!attachment.leaving) await this.markParticipantDisconnected(ws);
+  }
+
+  async kickParticipant(hostPlayerId, hostConnectionId, targetPlayerId) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const room = await this.ctx.storage.get("room");
+      if (!room || room.closed || room.expiresAt <= Date.now()) return null;
+      const host = room.participants.find(p =>
+        p.id === hostPlayerId && p.host && p.verified && p.connected && p.sessionId === hostConnectionId
+      );
+      const index = room.participants.findIndex(p =>
+        p.id === targetPlayerId && !p.host && p.verified
+      );
+      if (!host || index < 0) return null;
+
+      const target = room.participants[index];
+      const connectionId = target.connected ? target.sessionId : null;
+      room.participants.splice(index, 1);
+      for (const [ticketHash, ticket] of Object.entries(room.pendingTickets || {})) {
+        if (ticket && ticket.playerId === targetPlayerId) delete room.pendingTickets[ticketHash];
+      }
+      // Keep the same cleanup semantics as a normal verified-member departure.
+      room.history = [];
+      await this.ctx.storage.put("room", room);
+      await this.scheduleReconnectAlarm(room);
+      return { participant: target, connectionId };
+    });
   }
 
   async verifyParticipant(hostPlayerId, hostConnectionId, memberId) {
