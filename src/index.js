@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 
-const API_VERSION = "1.0.8";
+const API_VERSION = "1.0.9";
 const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
 const TICKET_TTL_MS = 60 * 1000;
 const RECONNECT_GRACE_MS = 45 * 1000;
@@ -45,7 +45,7 @@ export default {
         ok: true,
         service: "Encoder & Decoder Chat Network",
         apiVersion: API_VERSION,
-        roomTokenFormat: "64 base64url characters; room identifier plus a client-only 256-bit encryption secret",
+        roomTokenFormat: "12 decimal digits; room locator only. The 256-bit room secret remains client-side and is delivered in an RSA-OAEP encrypted key envelope.",
         maxParticipants: MAX_PARTICIPANTS,
         websocketPath: "/api/rooms/{roomId}/ws?ticket={one-time-ticket}",
         routes: [
@@ -89,11 +89,23 @@ export default {
         if (action === "close" && request.method === "POST") {
           const body = await readJson(request);
           if (!body.ownerKey) return error("owner_key_required", "Falta la clave administrativa de la sala.", 400);
-          return stub.fetch("https://room.internal/internal/close", {
+          const closeResponse = await stub.fetch("https://room.internal/internal/close", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ ownerKey: String(body.ownerKey) }),
           });
+          if (closeResponse.ok) {
+            const inviteCode = String(body.inviteCode || "");
+            if (/^\d{12}$/.test(inviteCode)) {
+              const directory = env.ROOMS.get(env.ROOMS.idFromName("global-create-rate"));
+              await directory.fetch("https://room.internal/internal/release-invite-code", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ inviteCode, roomId }),
+              });
+            }
+          }
+          return closeResponse;
         }
 
         if (action === "resume" && request.method === "POST") {
@@ -156,6 +168,15 @@ export class RoomDurableObject extends DurableObject {
     if (request.method === "POST" && url.pathname === "/internal/create-rate") {
       return this.checkCreateRate(await request.json());
     }
+    if (request.method === "POST" && url.pathname === "/internal/register-invite-code") {
+      return this.registerInviteCode(await request.json());
+    }
+    if (request.method === "POST" && url.pathname === "/internal/resolve-invite-code") {
+      return this.resolveInviteCode(await request.json());
+    }
+    if (request.method === "POST" && url.pathname === "/internal/release-invite-code") {
+      return this.releaseInviteCode(await request.json());
+    }
     if (request.method === "POST" && url.pathname === "/internal/close") {
       return this.closeRoom(await request.json());
     }
@@ -182,6 +203,85 @@ export class RoomDurableObject extends DurableObject {
       rates[ip] = entry;
       await this.ctx.storage.put("createRates", pruneCreateRates(rates, now));
       return json({ ok: true });
+    });
+  }
+
+  async registerInviteCode(input) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const code = String(input.inviteCode || "");
+      const roomId = String(input.roomId || "").toLowerCase();
+      const expiresAt = Number(input.expiresAt || 0);
+      if (!/^\d{12}$/.test(code) || !/^[a-f0-9]{32}$/.test(roomId) || !Number.isFinite(expiresAt) || expiresAt <= Date.now())
+        return error("invalid_invite_registration", "No se pudo registrar el código de invitación.", 400);
+
+      const now = Date.now();
+      const codes = (await this.ctx.storage.get("inviteCodes")) || {};
+      for (const [oldCode, entry] of Object.entries(codes)) {
+        if (!entry || entry.expiresAt <= now) delete codes[oldCode];
+      }
+      const existing = codes[code];
+      if (existing && existing.expiresAt > now) {
+        await this.ctx.storage.put("inviteCodes", codes);
+        return json({ ok: true, registered: false });
+      }
+      codes[code] = { roomId, expiresAt };
+      const keys = Object.keys(codes);
+      if (keys.length > 50000) {
+        keys.sort((a, b) => codes[a].expiresAt - codes[b].expiresAt);
+        for (let i = 0; i < keys.length - 50000; i++) delete codes[keys[i]];
+      }
+      await this.ctx.storage.put("inviteCodes", codes);
+      return json({ ok: true, registered: true });
+    });
+  }
+
+  async resolveInviteCode(input) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const now = Date.now();
+      const ip = cleanClientIp(input.clientIp);
+      const rates = (await this.ctx.storage.get("inviteLookupRates")) || {};
+      let rate = rates[ip];
+      if (!rate || now - rate.startedAt >= 5 * 60 * 1000) rate = { startedAt: now, count: 0 };
+      if (rate.count >= 20) {
+        await this.ctx.storage.put("inviteLookupRates", pruneCreateRates(rates, now));
+        return error("invite_lookup_rate_limited", "Demasiados intentos. Espera unos minutos.", 429);
+      }
+      rate.count++;
+      rates[ip] = rate;
+      for (const [oldIp, entry] of Object.entries(rates)) {
+        if (!entry || now - entry.startedAt >= 10 * 60 * 1000) delete rates[oldIp];
+      }
+      const rateKeys = Object.keys(rates);
+      if (rateKeys.length > 2048) {
+        rateKeys.sort((a, b) => rates[a].startedAt - rates[b].startedAt);
+        for (let i = 0; i < rateKeys.length - 2048; i++) delete rates[rateKeys[i]];
+      }
+      await this.ctx.storage.put("inviteLookupRates", rates);
+
+      const code = String(input.inviteCode || "");
+      if (!/^\d{12}$/.test(code)) return error("invalid_invite_code", "El código debe tener 12 dígitos.", 400);
+      const codes = (await this.ctx.storage.get("inviteCodes")) || {};
+      const entry = codes[code];
+      if (!entry || entry.expiresAt <= now) {
+        if (entry) { delete codes[code]; await this.ctx.storage.put("inviteCodes", codes); }
+        return error("invite_not_found", "El código no existe o ya caducó.", 404);
+      }
+      return json({ ok: true, roomId: entry.roomId });
+    });
+  }
+
+  async releaseInviteCode(input) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const code = String(input.inviteCode || "");
+      const roomId = String(input.roomId || "").toLowerCase();
+      if (!/^\d{12}$/.test(code) || !/^[a-f0-9]{32}$/.test(roomId)) return json({ ok: true, released: false });
+      const codes = (await this.ctx.storage.get("inviteCodes")) || {};
+      if (codes[code] && codes[code].roomId === roomId) {
+        delete codes[code];
+        await this.ctx.storage.put("inviteCodes", codes);
+        return json({ ok: true, released: true });
+      }
+      return json({ ok: true, released: false });
     });
   }
 
@@ -283,6 +383,7 @@ export class RoomDurableObject extends DurableObject {
       joinedAt: now,
       lastHeartbeatAt: now,
       resumeHash: await sha256Hex(input.resumeToken),
+      keyExchangePublicKey: String(input.keyExchangePublicKey || ""),
       disconnectedAt: null,
       resumeUntil: null,
       sessionId: null,
@@ -429,10 +530,32 @@ export class RoomDurableObject extends DurableObject {
       this.broadcast({ type: "participant_resumed", playerId: participant.id, nickname: participant.nickname, host: !!participant.host, timestamp: Date.now() }, server);
       await this.broadcastParticipants();
     }
+    this.notifyInviteKeyRequests(room);
 
     // New clients remain invisible to the room until the host validates an
     // end-to-end proof of invitation-token possession.
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  notifyInviteKeyRequests(room) {
+    if (!room || room.closed) return;
+    const hosts = (room.participants || []).filter(p => p.host && p.connected && p.sessionId);
+    const pending = (room.participants || []).filter(p => !p.host && !p.verified && p.connected && p.sessionId && p.keyExchangePublicKey);
+    if (!hosts.length || !pending.length) return;
+    for (const host of hosts) {
+      for (const ws of this.ctx.getWebSockets()) {
+        const attachment = ws.deserializeAttachment() || {};
+        if (attachment.playerId !== host.id || attachment.connectionId !== host.sessionId) continue;
+        for (const guest of pending) {
+          this.send(ws, {
+            type: "invite_key_request",
+            playerId: guest.id,
+            nickname: guest.nickname,
+            publicKey: guest.keyExchangePublicKey,
+          });
+        }
+      }
+    }
   }
 
   async webSocketMessage(ws, message) {
@@ -589,9 +712,11 @@ export class RoomDurableObject extends DurableObject {
       const targetId = String(data.to || "");
       const payloadText = JSON.stringify(data.payload ?? null);
       if (!targetId || payloadText.length > MAX_SIGNAL_BYTES) return;
-      const target = room.participants.find(p => p.id === targetId && p.connected && (p.host || p.verified));
+      const payload = data.payload ?? null;
+      const target = room.participants.find(p => p.id === targetId && p.connected && p.sessionId &&
+        (p.host || p.verified || (participant.host && !p.verified && p.keyExchangePublicKey && payload && payload.kind === "invite-key-envelope")));
       if (!target) return;
-      await this.routeSignal(playerId, connectionId, targetId, data.payload ?? null);
+      await this.routeSignal(playerId, connectionId, targetId, payload);
       return;
     }
 
@@ -875,10 +1000,13 @@ export class RoomDurableObject extends DurableObject {
         p.id === fromPlayerId && p.connected && p.sessionId === fromConnectionId
       );
       const target = room.participants.find(p =>
-        p.id === targetPlayerId && p.connected && (p.host || p.verified) && p.sessionId
+        p.id === targetPlayerId && p.connected && p.sessionId &&
+        (p.host || p.verified || (sender && sender.host && !p.verified && p.keyExchangePublicKey && payload && payload.kind === "invite-key-envelope"))
       );
       if (!sender || !target) return false;
       if (!sender.host && !sender.verified && (payload == null || payload.kind !== "call-proof" || !target.host))
+        return false;
+      if (sender.host && !target.host && !target.verified && (payload == null || payload.kind !== "invite-key-envelope"))
         return false;
 
       const encoded = JSON.stringify({
@@ -930,11 +1058,35 @@ async function createRoom(request, env, url) {
   const result = await response.json();
   if (!response.ok || !result.ok) return json(result, response.status);
 
+  const directory = env.ROOMS.get(env.ROOMS.idFromName("global-create-rate"));
+  let inviteCode = "";
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const candidate = randomInviteCode();
+    const registration = await directory.fetch("https://room.internal/internal/register-invite-code", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ inviteCode: candidate, roomId, expiresAt: result.expiresAt }),
+    });
+    const registered = await registration.json();
+    if (registration.ok && registered.ok && registered.registered) { inviteCode = candidate; break; }
+  }
+  if (!inviteCode) {
+    try {
+      await stub.fetch("https://room.internal/internal/close", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ownerKey }),
+      });
+    } catch (_) {}
+    return error("invite_code_allocation_failed", "No se pudo generar un código de invitación. Intenta crear la sala otra vez.", 503);
+  }
+
   const wsUrl = makeWebSocketUrl(url, roomId, ticket);
   return json({
     ok: true,
     apiVersion: API_VERSION,
     roomId,
+    inviteCode,
     ownerKey,
     playerId,
     ticket,
@@ -947,20 +1099,36 @@ async function createRoom(request, env, url) {
 
 async function joinRoom(request, env, url) {
   const body = await readJson(request);
-  const roomId = String(body.roomId || "").toLowerCase();
+  const inviteCode = String(body.inviteCode || "");
+  const keyExchangePublicKey = String(body.keyExchangePublicKey || "");
+  if (!/^\d{12}$/.test(inviteCode))
+    return error("invalid_invite_code", "El código de invitación debe tener 12 dígitos.", 400);
+  if (!/^[A-Za-z0-9+/=]{100,1024}$/.test(keyExchangePublicKey))
+    return error("invalid_key_exchange_key", "No se pudo iniciar el intercambio seguro de la clave.", 400);
+
+  const directory = env.ROOMS.get(env.ROOMS.idFromName("global-create-rate"));
+  const clientIp = cleanClientIp(request.headers.get("CF-Connecting-IP"));
+  const lookupResponse = await directory.fetch("https://room.internal/internal/resolve-invite-code", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ inviteCode, clientIp }),
+  });
+  const lookup = await lookupResponse.json();
+  if (!lookupResponse.ok || !lookup.ok) return json(lookup, lookupResponse.status);
+  const roomId = String(lookup.roomId || "").toLowerCase();
   if (!/^[a-f0-9]{32}$/.test(roomId))
-    return error("invalid_room", "La invitación no es válida.", 400);
+    return error("invite_not_found", "El código no existe o ya caducó.", 404);
+
   const nickname = cleanNickname(body.nickname);
   const playerId = randomHex(8);
   const ticket = base64Url(randomBytes(32));
   const resumeToken = base64Url(randomBytes(32));
   const stub = getRoomStub(env, roomId);
-  const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
 
   const response = await stub.fetch("https://room.internal/internal/join", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ nickname, playerId, ticket, resumeToken, clientIp }),
+    body: JSON.stringify({ nickname, playerId, ticket, resumeToken, clientIp, keyExchangePublicKey }),
   });
   const result = await response.json();
   if (!response.ok || !result.ok) return json(result, response.status);
@@ -969,6 +1137,7 @@ async function joinRoom(request, env, url) {
     ok: true,
     apiVersion: API_VERSION,
     roomId,
+    inviteCode,
     playerId: result.playerId,
     ticket: result.ticket,
     resumeToken,
@@ -1085,6 +1254,18 @@ function randomBytes(length) {
   const out = new Uint8Array(length);
   crypto.getRandomValues(out);
   return out;
+}
+
+function randomInviteCode() {
+  let code = "";
+  while (code.length < 12) {
+    const bytes = randomBytes(32);
+    for (let i = 0; i < bytes.length && code.length < 12; i++) {
+      // Rejection sampling avoids modulo bias in the decimal digits.
+      if (bytes[i] < 250) code += String(bytes[i] % 10);
+    }
+  }
+  return code;
 }
 
 function randomHex(lengthBytes) {
